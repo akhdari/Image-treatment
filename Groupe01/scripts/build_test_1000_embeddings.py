@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from typing import Sequence
 
 import numpy as np
 import torch
@@ -39,32 +40,92 @@ def features(output):
     return output.last_hidden_state[:, 0]
 
 
-def encode_images(kind: str, model_name: str, paths, batch: int) -> np.ndarray:
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = AutoModel.from_pretrained(model_name).to(device).eval()
-    if kind in ("clip", "siglip"):
-        processor = AutoProcessor.from_pretrained(model_name)
-    else:
-        processor = AutoImageProcessor.from_pretrained(model_name)
+class HFImageEncoder:
+    """Load one Phase 1-compatible Hugging Face image encoder for reuse."""
 
-    projection = getattr(model, "visual_projection", None) if kind == "clip" else None
-    projection_dim = getattr(model.config, "projection_dim", None) if kind == "clip" else None
-    output = []
-    for start in range(0, len(paths), batch):
-        images = [Image.open(path).convert("RGB") for path in paths[start:start + batch]]
-        pixel_values = processor(images=images, return_tensors="pt")["pixel_values"].to(device)
-        with torch.no_grad():
-            if kind in ("clip", "siglip"):
-                encoded = model.get_image_features(pixel_values=pixel_values)
-                encoded = features(encoded)
-                if projection is not None and projection_dim is not None and encoded.shape[-1] != projection_dim:
-                    encoded = projection(encoded)
-            else:
-                encoded = model(pixel_values=pixel_values).last_hidden_state[:, 0]
-        output.append(encoded.float().cpu().numpy())
-        del images
-    vectors = np.concatenate(output, axis=0)
-    return l2_normalize(vectors.astype(np.float32))
+    def __init__(
+        self,
+        kind: str,
+        model_name: str,
+        *,
+        local_files_only: bool = False,
+    ) -> None:
+        if kind not in ("clip", "siglip", "dinov2"):
+            raise ValueError(f"Unsupported image encoder kind: {kind}")
+        self.kind = kind
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.model = AutoModel.from_pretrained(
+            model_name,
+            local_files_only=local_files_only,
+        ).to(self.device).eval()
+        if kind in ("clip", "siglip"):
+            self.processor = AutoProcessor.from_pretrained(
+                model_name,
+                local_files_only=local_files_only,
+            )
+        else:
+            self.processor = AutoImageProcessor.from_pretrained(
+                model_name,
+                local_files_only=local_files_only,
+            )
+        self.projection = (
+            getattr(self.model, "visual_projection", None) if kind == "clip" else None
+        )
+        self.projection_dim = (
+            getattr(self.model.config, "projection_dim", None) if kind == "clip" else None
+        )
+
+    def encode(self, paths: Sequence[str | Path], batch: int) -> np.ndarray:
+        paths = list(paths)
+        if not paths:
+            raise ValueError("At least one image path is required")
+        if batch < 1:
+            raise ValueError("batch must be a positive integer")
+
+        output = []
+        for start in range(0, len(paths), batch):
+            images = []
+            for path in paths[start : start + batch]:
+                with Image.open(path) as image:
+                    images.append(image.convert("RGB"))
+            pixel_values = self.processor(images=images, return_tensors="pt")[
+                "pixel_values"
+            ].to(self.device)
+            with torch.no_grad():
+                if self.kind in ("clip", "siglip"):
+                    encoded = self.model.get_image_features(pixel_values=pixel_values)
+                    encoded = features(encoded)
+                    if (
+                        self.projection is not None
+                        and self.projection_dim is not None
+                        and encoded.shape[-1] != self.projection_dim
+                    ):
+                        encoded = self.projection(encoded)
+                else:
+                    encoded = self.model(pixel_values=pixel_values).last_hidden_state[:, 0]
+            output.append(encoded.float().cpu().numpy())
+
+        vectors = np.concatenate(output, axis=0).astype(np.float32)
+        if not np.isfinite(vectors).all():
+            raise ValueError("Encoder produced non-finite embeddings")
+        return l2_normalize(vectors)
+
+
+def encode_images(
+    kind: str,
+    model_name: str,
+    paths: Sequence[str | Path],
+    batch: int,
+    *,
+    local_files_only: bool = False,
+) -> np.ndarray:
+    """Backward-compatible helper using the Phase 1 image preprocessing."""
+    encoder = HFImageEncoder(
+        kind,
+        model_name,
+        local_files_only=local_files_only,
+    )
+    return encoder.encode(paths, batch)
 
 
 def main() -> None:

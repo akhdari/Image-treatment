@@ -1,0 +1,13 @@
+{
+  "split": "test_100",
+  "method": "CLIP_Top1_Retrieval_Only",
+  "metrics": {
+    "BLEU-1": 0.5371,
+    "BLEU-2": 0.3333,
+    "BLEU-3": 0.1956,
+    "BLEU-4": 0.1091,
+    "ROUGE-L": 0.3938,
+    "CIDEr": 0.5361,
+    "METEOR": 0.3786
+  }
+}

@@ -1,0 +1,1 @@
+query_image_id,query_object_categories,rank,image_id,image_path,cosine_similarity,is_relevant,shared_object_categories

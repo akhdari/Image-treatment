@@ -1,0 +1,71 @@
+{
+  "status": "blocked_before_retrieval",
+  "dataset": {
+    "knowledge_base_images": 10000,
+    "validation_queries": 100,
+    "local_phase1_kb_validation_overlap": 0,
+    "archive_kb_validation_overlap": 0,
+    "official_test_accessed": false,
+    "phase1_split_files_modified": false
+  },
+  "model": {
+    "encoder": "SigLIP-B/16",
+    "model_id": "google/siglip-base-patch16-224",
+    "embedding_dimension": 768,
+    "retrieval_method": "exact NumPy cosine similarity"
+  },
+  "archive": {
+    "url": "https://github.com/cerine25/rag-image-final/releases/download/g1-v1.2/g1-v1.2-embeddings.zip",
+    "sha256": "7b1b068644c55b57cd331afc2e8384f0d1293fa04d1efd25f6dbc8bc345d83dd",
+    "sha256_matches_official_checksum": true,
+    "restored_files": [
+      "artifacts/embeddings/siglip-b16/kb_img.npy",
+      "artifacts/embeddings/siglip-b16/ids_kb.npy",
+      "artifacts/embeddings/siglip-b16/val_img.npy",
+      "artifacts/embeddings/siglip-b16/ids_val.npy"
+    ],
+    "rgb_images_restored": false
+  },
+  "integrity": {
+    "kb_embeddings": {
+      "shape": [10000, 768],
+      "dtype": "float32",
+      "finite": true,
+      "max_absolute_l2_norm_error": 1.1920928955078125e-07,
+      "id_count": 10000,
+      "unique_id_count": 10000,
+      "matches_phase1_split": false,
+      "matching_phase1_ids": 822,
+      "phase1_ids_missing_from_archive": 9178,
+      "unexpected_archive_ids": 9178
+    },
+    "validation_embeddings": {
+      "shape": [100, 768],
+      "dtype": "float32",
+      "finite": true,
+      "max_absolute_l2_norm_error": 1.1920928955078125e-07,
+      "id_count": 100,
+      "unique_id_count": 100,
+      "matches_phase1_split": false,
+      "matching_phase1_ids": 0,
+      "phase1_ids_missing_from_archive": 100,
+      "unexpected_archive_ids": 100
+    },
+    "phase1_annotations_contain_archive_ids": {
+      "kb_matches": 822,
+      "kb_total": 10000,
+      "validation_matches": 0,
+      "validation_total": 100
+    }
+  },
+  "evaluation": {
+    "retrieval_executed": false,
+    "result_rows": 0,
+    "metrics": null,
+    "reason": "The official archive ID arrays do not match the Phase 1 KB and validation split IDs; the vectors cannot be mapped to the requested metadata and annotations."
+  },
+  "required_artifacts": [
+    "SigLIP-B/16 kb_img.npy and ids_kb.npy for the exact IDs in Phase 1 splits/kb_train_ids.json",
+    "SigLIP-B/16 val_img.npy and ids_val.npy for the exact IDs in Phase 1 splits/val_ids.json"
+  ]
+}

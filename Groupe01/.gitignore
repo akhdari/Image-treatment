@@ -15,6 +15,7 @@ data/images/
 *.tar.gz
 *.png
 !artifacts/eda/*.png
+.pytest_cache/
 
 logs/
 !reports/figures/*.png

@@ -8,8 +8,6 @@ captioning on MS COCO. Group G1 technique: Naive / Dense RAG.
 **Data and artifacts:** `artifacts/` (JSON/CSV/PNG) is in the public repository https://github.com/cerine25/rag-image-final. Embeddings and FAISS indexes are in the release `g1-v1.2` of that repository.
 
 **Release `g1-v1.2`** — official test set: **1,000 images** (COCO val2017).
-The 100-image test of the earlier frozen release `g1-v1.1` is kept unchanged as
-a *legacy* set (see [Test sets](#test-sets)).
 
 ## Splits
 
@@ -18,33 +16,23 @@ a *legacy* set (see [Test sets](#test-sets)).
 | Knowledge base | COCO train2017 | 10,000 images, 50,000 captions | Retrieval index |
 | Validation | COCO train2017 (disjoint from KB) | 100 images | Encoder / config selection |
 | **Test (official)** | COCO val2017 | **1,000 images**, 5,000 reference captions | Final evaluation |
-| Test (legacy) | COCO val2017 | 100 images, 500 reference captions | Kept for reference, frozen in `g1-v1.1` |
 
 ## Test sets
 
-The project specification states 100 test images in sections 4.1/4.2 and
-1,000 in section 4.4. The instructor indicated (verbally) that the test set
-must contain **1,000 images**, so:
-
-- **Official test**: `experiments/test_1000_val2017/splits/test_1000.json`
-  (1,000 images, disjoint from the KB, the validation split and the legacy test).
-- **Legacy test**: `artifacts/splits/test.json` (100 images) is part of the
-  frozen release `g1-v1.1` and is **not modified** (SHA-256 hashes are recorded
-  in `artifacts/manifest.json` and
-  `experiments/test_1000_val2017/manifests/verification.json`).
-- The decision is recorded in `reports/split_confirmation.json`.
+The Phase 2 dataset policy uses `experiments/test_1000_val2017/splits/test_1000.json`
+as the sole test split (1,000 images, disjoint from the KB and validation split).
 
 Selection of the encoder/configuration is done on the **validation** split only;
-neither test set is used to select a configuration.
+the official test is not used to select a configuration.
 
 ## Anti-leakage audit
 
     python scripts/check_leak_test1000.py      # ID + caption leakage for the 1,000 test
     python scripts/qc_test_1000.py             # full QC report for the 1,000 test
 
-Verified: test(1000) ∩ KB = 0, test(1000) ∩ validation = 0,
-test(1000) ∩ legacy test(100) = 0, and no test reference caption
-belongs to a KB image. Captions are stored in separate files:
+Verified for the official test: test(1000) ∩ KB = 0,
+test(1000) ∩ validation = 0, and no test reference caption belongs to a KB
+image. Captions are stored in separate files:
 `kb_captions.jsonl` (indexed) vs `eval_refs_*.jsonl` (evaluation only).
 QC reports: `artifacts/qc/qc_report.md` (frozen `g1-v1.1`, 40 checks, French labels;
 English version: `reports/qc_report_g1-v1.1_en.md`) and
@@ -115,6 +103,98 @@ Prebuilt data (Windows PowerShell), from the repository root:
     Expand-Archive -Path g1-v1.2-test1000-embeddings.zip -DestinationPath .
 
 See also `PHASE1_REPRODUCTION_GUIDE.md` and `docs/DATASET_CARD.md`.
+
+## Phase 2 dense visual retrieval
+
+The primary visual encoder remains SigLIP base patch16/224 (768 dimensions).
+Phase 2 uses NumPy exact cosine search for the 10,000-image knowledge base;
+it does not require FAISS or a vector database.
+
+**Dataset policy:** Knowledge-base IDs come from `kb_train_ids.json`, development
+metrics use `val_ids.json`, and only the 1,000-image `test_ids_1000.json` split
+may be used for final evaluation. The official test remains untouched until final
+evaluation.
+
+The implementation is in `dense_retrieval.py`:
+
+- `DenseRetriever.from_artifacts("artifacts")` loads
+  `artifacts/embeddings/siglip-b16/kb_img.npy` and `ids_kb.npy`.
+- `VisualQueryBuilder` in `visual_query.py` is the Member 1 entry point.
+  It validates and loads an RGB image, produces a normalized 768-D SigLIP
+  embedding, constructs a `(1, 768)` query, and calls the existing retriever.
+- `SigLIPQueryEmbedder` validates query images and produces L2-normalized
+  768-dimensional SigLIP vectors using the same model as Phase 1.
+- `build_query(path)` returns a `VisualQuery` with a contiguous `float32`
+  embedding matrix shaped `(1, 768)`, ready for the existing retrieval API.
+- `search_release(release, query, top_k=5)` calls
+  `Release.search_images(...)` and preserves its `(scores, image_ids)` return
+  format. Pass `query_id` when the query image has a known dataset ID so the
+  existing self-retrieval guard can be applied.
+- `DenseRetriever.retrieve(...)` returns structured top-K rows containing
+  image IDs, resolved image paths, and cosine scores.
+- `Release.search_images(...)` keeps its existing `(scores, image_ids)` API.
+  It uses FAISS when available and otherwise falls back to NumPy retrieval.
+- Query image generation uses the same RGB conversion, Hugging Face processor,
+  feature extraction, and L2 normalization as the Phase 1 embedding script.
+  The model is loaded lazily and reused by the embedder; model downloads are
+  disabled by default (`local_files_only=True`).
+
+Example:
+
+```python
+from rag_data import Release
+from visual_query import VisualQueryBuilder
+
+release = Release("artifacts", encoder="siglip-b16")
+query_builder = VisualQueryBuilder()
+embedding = query_builder.encode_image("path/to/query.jpg")
+query = query_builder.build_query("path/to/query.jpg")
+scores, image_ids = query_builder.retrieve(
+    release,
+    "path/to/query.jpg",
+    top_k=5,
+)
+```
+
+### Member 1 usage
+
+`VisualQueryBuilder` provides the standalone visual-analysis interface:
+
+```python
+from visual_query import VisualQueryBuilder, precomputed_queries
+
+builder = VisualQueryBuilder()
+query = builder.build_query("path/to/query.jpg", image_id=123)
+batch = builder.build_query_batch(["path/to/query.jpg"], image_ids=[123])
+validation = precomputed_queries(release, "val")
+scores, image_ids = builder.retrieve(release, "path/to/query.jpg", top_k=5)
+```
+
+External input is RGB-processed and encoded with SigLIP-B/16 into a normalized
+`float32` `(1, 768)` vector. Precomputed validation vectors use
+`release.image_embeddings("val")` and `release.ids("val")` without loading the
+encoder. The legacy `"test"` alias is rejected; code must use `"test1000"` for
+the official test only.
+
+Run the focused component tests:
+
+```powershell
+python -m unittest discover -s tests -p "test_*.py" -v
+```
+
+The validation-only real-data evaluator is `scripts/evaluate_phase2_dense.py`.
+It verifies that embedding ID arrays exactly match the Phase 1 KB and validation
+splits before retrieving or writing metrics:
+
+```powershell
+python scripts/evaluate_phase2_dense.py --archive g1-v1.2-embeddings.zip
+```
+
+The g1-v1.2 archive has the expected SigLIP dimensions and normalization, but
+its bundled KB/validation IDs do not match the extracted Phase 1 split files in
+this workspace. The evaluator therefore stops without computing retrieval
+metrics until compatible vectors are provided. See
+`docs/PHASE2_ACCEPTANCE.md` and `reports/phase2_dense_retrieval_report.md`.
 
 ## Contributors
 

@@ -31,17 +31,76 @@ class Release:
         self.encoder = encoder
         self.tables, self.emb, self.idx = self.root / "tables", self.root / "embeddings" / encoder, self.root / "index"
         self._kbc = None; self._meta = None; self._faiss = {}
-        self.splits = {s: json.load(open(self.root / "splits" / f"{s}.json"))["images"] for s in ("kb", "val", "test")}
+        self._dense_retriever = None
+        self.splits = {}
+        for split in ("kb", "val", "test"):
+            if split == "test":
+                continue
+            split_path = self.root / "splits" / f"{split}.json"
+            if split_path.is_file():
+                with split_path.open(encoding="utf-8") as stream:
+                    self.splits[split] = json.load(stream)["images"]
+
+        official_test_path = (
+            self.root.parent
+            / "experiments"
+            / "test_1000_val2017"
+            / "splits"
+            / "test_1000.json"
+        )
+        if official_test_path.is_file():
+            with official_test_path.open(encoding="utf-8") as stream:
+                rows = json.load(stream)["images"]
+            self.splits["test1000"] = rows
 
     # ---- identifiants & images
     def ids(self, split) -> np.ndarray:
+        if split == "test":
+            raise ValueError(
+                "Unsupported test alias; use 'test1000' for the official 1,000-image test."
+            )
+        if split == "test1000":
+            return np.load(
+                self.root.parent
+                / "experiments"
+                / "test_1000_val2017"
+                / "embeddings"
+                / self.encoder
+                / "ids_test_1000.npy"
+            )
         return np.load(self.emb / f"ids_{split}.npy")
 
     def image_path(self, split, image_id) -> Path:
+        if split == "test":
+            raise ValueError(
+                "Unsupported test alias; use 'test1000' for the official 1,000-image test."
+            )
+        if split == "test1000":
+            return (
+                self.root.parent
+                / "experiments"
+                / "test_1000_val2017"
+                / "images_rgb"
+                / "test_1000"
+                / f"{int(image_id):012d}.jpg"
+            )
         return self.root / "images_rgb" / split / f"{int(image_id):012d}.jpg"
 
     # ---- embeddings
     def image_embeddings(self, split) -> np.ndarray:
+        if split == "test":
+            raise ValueError(
+                "Unsupported test alias; use 'test1000' for the official 1,000-image test."
+            )
+        if split == "test1000":
+            return np.load(
+                self.root.parent
+                / "experiments"
+                / "test_1000_val2017"
+                / "embeddings"
+                / self.encoder
+                / "test_1000_img.npy"
+            )
         return np.load(self.emb / f"{split}_img.npy")
 
     def kb_text_embeddings(self):
@@ -86,13 +145,44 @@ class Release:
 
     def search_images(self, Q: np.ndarray, k=5, query_ids=None, kind="flatip"):
         """Top-k images de la KB (cosinus). `query_ids` : IDs des images requêtes -> toute collision est refusée."""
-        S, I = self._index(kind).search(np.ascontiguousarray(Q, dtype=np.float32), k)
-        kb_ids = np.load(self.emb / "ids_kb.npy")
-        out = kb_ids[I]
-        if query_ids is not None:
-            qi = np.asarray(query_ids)[:, None]
-            assert not (out == qi).any(), "FUITE : une image requête a été retrouvée elle-même"
-        return S, out
+        index_path = self.idx / f"{self.encoder}_{kind}.faiss"
+        if not index_path.is_file():
+            return self.search_images_numpy(Q, k=k, query_ids=query_ids)
+        try:
+            S, I = self._index(kind).search(np.ascontiguousarray(Q, dtype=np.float32), k)
+            kb_ids = np.load(self.emb / "ids_kb.npy")
+            out = kb_ids[I]
+            if query_ids is not None:
+                qi = np.asarray(query_ids)[:, None]
+                assert not (out == qi).any(), "FUITE : une image requête a été retrouvée elle-même"
+            return S, out
+        except (FileNotFoundError, ImportError, ModuleNotFoundError):
+            return self.search_images_numpy(Q, k=k, query_ids=query_ids)
+
+    def search_images_numpy(self, Q: np.ndarray, k=5, query_ids=None, chunk_size=5000):
+        """NumPy exact cosine fallback, using the existing KB embedding/ID artifacts."""
+        from dense_retrieval import DenseRetriever
+
+        if self._dense_retriever is None:
+            self._dense_retriever = DenseRetriever.from_artifacts(
+                self.root,
+                encoder=self.encoder,
+            )
+        try:
+            rows = self._dense_retriever.retrieve(
+                np.ascontiguousarray(Q, dtype=np.float32),
+                top_k=k,
+                query_ids=query_ids,
+                chunk_size=chunk_size,
+                missing_file_policy="ignore",
+            )
+        except ValueError as exc:
+            if "Leakage guard" in str(exc):
+                raise AssertionError("FUITE : une image requête a été retrouvée elle-même") from exc
+            raise
+        S = np.asarray([[result.score for result in row] for row in rows], dtype=np.float32)
+        I = np.asarray([[result.image_id for result in row] for row in rows], dtype=np.int64)
+        return S, I
 
     def search_texts(self, Q: np.ndarray, k=5):
         """Image->texte : Q = embeddings image (même espace que la tour texte, CLIP/SigLIP). Renvoie (scores, caption_ids, image_ids)."""
