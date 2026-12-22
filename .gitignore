@@ -1,7 +1,30 @@
-/Groupe12/data/raw/train2017/
+.venv/
+__pycache__/
+.ipynb_checkpoints/
+executed_notebooks/
+*.pyc
+data/raw/
+data/images/
+*.jpg
+*.jpeg
+*.npy
+*.faiss
+*.index
+*.zip
+*.tar
+*.tar.gz
+*.png
+!artifacts/eda/*.png
+.pytest_cache/
 
-/Groupe12/data/raw/train2017/
-
-/Groupe12/data/raw/train2017/
-/Groupe12/data/raw/annotations/instances_train2017.json
-/Groupe12/data/raw/annotations/person_keypoints_train2017.json
+logs/
+!reports/figures/*.png
+# LaTeX temp
+*.aux
+*.bbl
+*.blg
+*.log
+*.toc
+*.out
+texput.log
+release_assets/

@@ -1,169 +1,171 @@
-"""Fonctions utilitaires partagées par tous les scripts."""
-import hashlib
-import json
-import re
+"""Utilitaires partagés : config, chemins, I/O JSONL, hash, logging, seeds."""
+from __future__ import annotations
+import hashlib, json, logging, os, platform, random, re, sys, time
 from pathlib import Path
-
 import numpy as np
-from PIL import Image, ImageOps
+import yaml
 
-import config as C
+ROOT = Path(__file__).resolve().parent
 
 
-# ============================ JSON ============================
-def load_json(path):
+def load_config(path: str | Path | None = None) -> dict:
+    # RAG_CONFIG=config_test.yaml permet de lancer tout le pipeline sur le mini-COCO synthétique
+    path = path or os.environ.get("RAG_CONFIG") or ROOT / "config.yaml"
+    with open(ROOT / path if not Path(path).is_absolute() else path, encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def paths(cfg: dict) -> dict[str, Path]:
+    a = ROOT / cfg["paths"]["artifacts"]
+    p = {
+        "raw": ROOT / cfg["paths"]["raw"],
+        "art": a,
+        "splits": a / "splits",
+        "images": a / "images_rgb",
+        "tables": a / "tables",
+        "emb": a / "embeddings",
+        "index": a / "index",
+        "eda": a / "eda",
+        "qc": a / "qc",
+        "audit": a / "audit",
+    }
+    return p
+
+
+def mkdirs(p: dict[str, Path]) -> None:
+    for k, v in p.items():
+        if k != "raw":
+            v.mkdir(parents=True, exist_ok=True)
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    try:
+        import torch
+        torch.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+    except ImportError:
+        pass
+
+
+def get_logger(name: str) -> logging.Logger:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s",
+                        datefmt="%H:%M:%S", stream=sys.stdout)
+    return logging.getLogger(name)
+
+
+def write_jsonl(path: Path, rows) -> int:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    n = 0
+    with open(path, "w", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            n += 1
+    return n
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(l) for l in f if l.strip()]
+
+
+def write_json(path: Path, obj) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2, ensure_ascii=False, default=_json_default)
+
+
+def read_json(path: Path):
     with open(path, encoding="utf-8") as f:
         return json.load(f)
 
 
-def save_json(obj, path):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(obj, f, indent=2, ensure_ascii=False)
+def _json_default(o):
+    if isinstance(o, (np.integer,)):
+        return int(o)
+    if isinstance(o, (np.floating,)):
+        return float(o)
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    if isinstance(o, Path):
+        return str(o)
+    if isinstance(o, set):
+        return sorted(o)
+    raise TypeError(type(o))
 
 
-# ============================ Images ============================
-def md5_file(path):
-    h = hashlib.md5()
+def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
+    h = hashlib.sha256()
     with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
+        while b := f.read(chunk):
+            h.update(b)
     return h.hexdigest()
 
 
-def load_image(path):
-    """Ouvre une image, corrige l'orientation EXIF et convertit en RGB."""
-    img = Image.open(path)
-    img = ImageOps.exif_transpose(img)
-    return img.convert("RGB")
+def sha256_ids(ids) -> str:
+    return hashlib.sha256(json.dumps(sorted(int(i) for i in ids)).encode()).hexdigest()
 
 
-# ============ Annotations COCO (version allégée, mise en cache) ============
-def _fix_keys(slim):
-    slim["images"] = {int(k): v for k, v in slim["images"].items()}
-    slim["categories"] = {int(k): v for k, v in slim["categories"].items()}
-    return slim
+def env_info() -> dict:
+    info = {"python": platform.python_version(), "platform": platform.platform()}
+    for m in ["numpy", "PIL", "faiss", "torch", "transformers", "sentence_transformers", "sklearn", "scipy",
+              "pandas", "matplotlib"]:
+        try:
+            mod = __import__(m)
+            info[m] = getattr(mod, "__version__", "?")
+        except ImportError:
+            pass
+    return info
 
 
-def get_slim(split, img_dir):
-    """Retourne les annotations COCO UNIQUEMENT pour les images présentes dans img_dir.
-
-    Les gros fichiers instances_*.json (448 Mo pour train) ne sont lus qu'une seule fois ;
-    ensuite on réutilise data/processed/slim_<split>.json (quelques Mo).
-    Structure : {"categories": {id: {...}}, "images": {id: {file_name, width, height,
-                 captions: [5 captions BRUTES], objects: [{category_id,bbox,area,iscrowd}]}}}
-    """
-    cache = C.PROCESSED / f"slim_{split}.json"
-    files = sorted(p.name for p in Path(img_dir).glob("*.jpg"))
-    if cache.exists():
-        slim = load_json(cache)
-        if slim["n_files"] == len(files):
-            return _fix_keys(slim)
-    print(f"[common] Construction du cache d'annotations '{split}' "
-          "(une seule fois, peut utiliser 2-4 Go de RAM)...")
-    caps = load_json(C.ANN_DIR / f"captions_{split}2017.json")
-    inst = load_json(C.ANN_DIR / f"instances_{split}2017.json")
-    fileset = set(files)
-    images = {}
-    for im in caps["images"]:
-        if im["file_name"] in fileset:
-            images[im["id"]] = {"file_name": im["file_name"], "width": im["width"],
-                                "height": im["height"], "captions": [], "objects": []}
-    # captions triées par id d'annotation, texte BRUT conservé tel quel
-    for a in sorted(caps["annotations"], key=lambda a: a["id"]):
-        if a["image_id"] in images:
-            images[a["image_id"]]["captions"].append(a["caption"])
-    for a in inst["annotations"]:
-        if a["image_id"] in images:
-            images[a["image_id"]]["objects"].append(
-                {"category_id": a["category_id"], "bbox": a["bbox"],
-                 "area": a["area"], "iscrowd": a["iscrowd"]})
-    known = {v["file_name"] for v in images.values()}
-    slim = {"split": split, "n_files": len(files),
-            "categories": {str(c["id"]): {"name": c["name"], "supercategory": c["supercategory"]}
-                           for c in inst["categories"]},
-            "images": {str(k): v for k, v in images.items()},
-            "unmatched_files": sorted(fileset - known)}
-    del caps, inst
-    save_json(slim, cache)
-    return _fix_keys(slim)
+# ---- nettoyage de légendes (UNIQUEMENT pour l'indexation/retrieval ; les références d'évaluation restent brutes)
+_WS = re.compile(r"\s+")
+_PUNCT = re.compile(r"[^\w\s']")
 
 
-# ============================ Légendes ============================
-def clean_caption(text):
-    """Nettoyage pour l'INDEXATION uniquement (jamais pour l'évaluation)."""
-    t = text.lower().strip()
-    t = re.sub(r"[^a-z0-9' ]+", " ", t)
-    return re.sub(r"\s+", " ", t).strip()
+def clean_caption(text: str) -> str:
+    t = text.strip().lower()
+    t = _PUNCT.sub(" ", t)
+    t = t.replace(" ' ", " ")
+    return _WS.sub(" ", t).strip()
 
 
-# ======== Attributs / contexte : heuristiques à base de mots-clés ========
-COLORS = {"white", "black", "red", "blue", "green", "yellow", "brown", "orange",
-          "pink", "gray", "grey", "purple"}
-SHAPES = {"round", "square", "rectangular", "circular", "oval", "triangular", "long", "tall"}
-INDOOR = {"kitchen", "bathroom", "bedroom", "living", "room", "indoor", "indoors", "inside",
-          "office", "restaurant", "toilet", "sink", "couch", "sofa", "bed", "desk"}
-OUTDOOR = {"street", "road", "field", "beach", "park", "outside", "outdoor", "outdoors",
-           "grass", "snow", "sky", "mountain", "water", "ocean", "forest", "city",
-           "sidewalk", "sand", "lake", "river", "yard"}
-NIGHT = {"night", "dark", "nighttime"}
-DAY = {"day", "daytime", "sunny", "sunlight", "morning", "afternoon", "bright"}
+def tokenize(text: str) -> list[str]:
+    return clean_caption(text).split()
 
 
-def caption_attributes(clean_captions):
-    """Déduit couleurs / formes / intérieur-extérieur / jour-nuit des captions (heuristique)."""
-    words = {w for c in clean_captions for w in c.split()}
-    colors = sorted({"gray" if w == "grey" else w for w in words & COLORS})
-    ind, out = bool(words & INDOOR), bool(words & OUTDOOR)
-    setting = "ambiguous" if (ind and out) else "indoor" if ind else "outdoor" if out else "unknown"
-    nig, day = bool(words & NIGHT), bool(words & DAY)
-    time = "ambiguous" if (nig and day) else "night" if nig else "day" if day else "unknown"
-    return {"colors": colors, "shapes": sorted(words & SHAPES), "setting": setting, "time": time}
+# ---- taxonomie de contexte (supercatégories COCO)
+INDOOR_SUPERCATS = {"furniture", "appliance", "kitchen", "electronic", "indoor"}
+OUTDOOR_SUPERCATS = {"vehicle", "outdoor", "animal"}
+INTERACTION_SUPERCATS_NON_PERSON = {"animal", "sports", "vehicle", "kitchen", "food", "furniture", "accessory", "indoor",
+                                    "electronic", "appliance", "outdoor"}
+
+COMPLEXITY_BINS = [("simple", 1, 2), ("medium", 3, 5), ("complex", 6, 9), ("crowded", 10, 10 ** 6)]
 
 
-# ======================= Relations spatiales (bbox) =======================
-def spatial_relation(b1, b2):
-    """Relation de l'objet 1 par rapport à l'objet 2. bbox COCO = [x, y, w, h] (y vers le bas)."""
-    x1, y1, w1, h1 = b1
-    x2, y2, w2, h2 = b2
-    ix = max(0, min(x1 + w1, x2 + w2) - max(x1, x2))
-    iy = max(0, min(y1 + h1, y2 + h2) - max(y1, y2))
-    inter = ix * iy
-    a1, a2 = w1 * h1, w2 * h2
-    if inter > 0:
-        if inter >= 0.9 * min(a1, a2):
-            return "inside" if a1 < a2 else "contains"
-        return "overlapping"
-    dx, dy = (x1 + w1 / 2) - (x2 + w2 / 2), (y1 + h1 / 2) - (y2 + h2 / 2)
-    if abs(dx) >= abs(dy):
-        return "left of" if dx < 0 else "right of"
-    return "above" if dy < 0 else "below"
+def complexity_label(n_objects: int) -> str:
+    for name, lo, hi in COMPLEXITY_BINS:
+        if lo <= n_objects <= hi:
+            return name
+    return "none"
 
 
-# ========================= Hash perceptuel (quasi-doublons) =========================
-def _bits(hexes):
-    return np.array([np.unpackbits(np.frombuffer(bytes.fromhex(h), dtype=np.uint8))
-                     for h in hexes], dtype=np.float32)
+def context_label(supercats: set[str] | list[str]) -> str:
+    s = set(supercats)
+    i, o = len(s & INDOOR_SUPERCATS), len(s & OUTDOOR_SUPERCATS)
+    if i > o:
+        return "indoor"
+    if o > i:
+        return "outdoor"
+    return "mixed"
 
 
-def _hamming(a, b):
-    return a @ (1 - b).T + (1 - a) @ b.T
+class Timer:
+    def __enter__(self):
+        self.t = time.perf_counter()
+        return self
 
-
-def near_duplicate_pairs(hexes, threshold, chunk=1000):
-    """Paires (i, j, distance) avec i < j dont la distance de Hamming <= threshold."""
-    B = _bits(hexes)
-    pairs = []
-    for s in range(0, len(B), chunk):
-        d = _hamming(B[s:s + chunk], B)
-        ii, jj = np.where(d <= threshold)
-        for i, j in zip(ii, jj):
-            if s + i < j:
-                pairs.append((int(s + i), int(j), int(d[i, j])))
-    return pairs
-
-
-def min_distance(hexes_a, hexes_b):
-    """Pour chaque hash de A : distance minimale vers B et indice du plus proche."""
-    d = _hamming(_bits(hexes_a), _bits(hexes_b))
-    return d.min(axis=1), d.argmin(axis=1)
+    def __exit__(self, *a):
+        self.dt = time.perf_counter() - self.t
